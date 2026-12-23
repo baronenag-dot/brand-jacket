@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brand jacket video</title>
+<meta name="claude:search" content="A light phone web app that puts a brand frame, a seed packet picture and an optional farmer name strip on a video, right inside the browser with no upload. People pick a frame and a video, watch a live preview, press one button and get an MP4 to save, share or send to cloud storage. Red and white, large buttons, made for weak mobile networks. Similar to a video watermark or overlay maker.">
+<meta name="theme-color" content="#c8102e">
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+:root{color-scheme:light;--red:#c8102e;--red2:#9e0b23;--ink:#1d1d1f;--mut:#5f5f66;--line:#e4e1dc;--bg:#f6f4f1;--card:#fff;--ok:#1f7a3f;--warn:#a15c00}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","Noto Sans Devanagari",sans-serif;overflow-x:clip}
+header{background:var(--red);color:#fff;padding:14px 16px;display:flex;align-items:center;gap:12px;position:sticky;top:0;z-index:5}
+header h1{font-size:21px;margin:0;line-height:1.2;flex:1}
+header small{display:block;font-weight:400;opacity:.9;font-size:13px}
+header button{background:rgba(255,255,255,.16);color:#fff;border:1.5px solid rgba(255,255,255,.6);border-radius:999px;padding:8px 14px;font:600 15px system-ui;min-height:44px}
+main{max-width:640px;margin:0 auto;padding:14px 14px 120px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px;margin-bottom:14px}
+.card h2{font-size:19px;margin:0 0 12px;display:flex;align-items:center;gap:10px}
+.n{background:var(--red);color:#fff;border-radius:50%;width:30px;height:30px;display:inline-grid;place-items:center;font-size:16px;flex:none}
+label{display:block;font-weight:600;font-size:15px;margin:10px 0 6px}
+select,input[type=text]{width:100%;font:16px system-ui;padding:12px;border:1.5px solid var(--line);border-radius:12px;background:#fff;color:var(--ink);min-height:48px}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+.row>*{flex:1 1 140px}
+.seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.seg button{border:1.5px solid var(--line);background:#fff;border-radius:12px;padding:10px 6px;font:600 15px system-ui;color:var(--ink);min-height:48px}
+.seg button[aria-pressed=true]{border-color:var(--red);background:#fff2f3;color:var(--red2)}
+.btn{display:block;width:100%;border:0;border-radius:14px;padding:15px;font:700 18px system-ui;min-height:54px;cursor:pointer}
+.primary{background:var(--red);color:#fff}
+.primary:disabled{background:#d9a3ab}
+.ghost{background:#fff;color:var(--ink);border:1.5px solid var(--line)}
+.small{font-size:14px;color:var(--mut);margin:8px 0 0}
+.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px}
+.chip{flex:none;border:1.5px solid var(--line);border-radius:14px;background:#fff;padding:6px;width:96px;text-align:center;font-size:13px;line-height:1.25}
+.chip img{width:100%;height:84px;object-fit:contain;display:block;margin-bottom:4px}
+.chip[aria-pressed=true]{border-color:var(--red);background:#fff2f3}
+.chip.add{display:grid;place-items:center;color:var(--red);font-weight:700;min-height:120px}
+.stage{position:relative;background:#111;border-radius:14px;overflow:hidden;margin:0 auto;max-height:62vh}
+.stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%}
+.stage video{object-fit:contain}
+.drop{border:2px dashed #d8b4ba;border-radius:14px;padding:18px;text-align:center;color:var(--mut)}
+.bar{height:14px;background:#f0e6e7;border-radius:99px;overflow:hidden;margin:12px 0 6px}
+.bar i{display:block;height:100%;width:0;background:var(--red);transition:width .2s}
+.big{font-size:30px;font-weight:800}
+.qc{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.qc span{font-size:14px;border-radius:99px;padding:4px 10px;background:#eef6f0;color:var(--ok)}
+.qc span.w{background:#fff4e5;color:var(--warn)}
+.acts{display:grid;gap:10px;margin-top:12px}
+.note{background:#fff8e6;border:1px solid #f0dca8;border-radius:12px;padding:10px 12px;font-size:14px;margin-top:10px}
+.vid{display:flex;gap:10px;align-items:center;border-top:1px solid var(--line);padding:10px 0}
+.vid:first-child{border-top:0}
+.vid b{display:block;font-size:15px;line-height:1.3;word-break:break-word}
+.vid small{color:var(--mut);font-size:13px}
+.vid .mini{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.vid .mini button{font:600 13px system-ui;border:1.5px solid var(--line);background:#fff;border-radius:10px;padding:7px 10px;min-height:36px}
+.tag{font-size:12px;border-radius:99px;padding:2px 8px;background:#eef6f0;color:var(--ok);margin-left:4px}
+dialog{border:0;border-radius:18px;padding:18px;max-width:92vw;width:440px}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+.hide{display:none!important}
+:focus-visible{outline:3px solid #1a5fd0;outline-offset:2px}
+@media(prefers-reduced-motion:reduce){.bar i{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Brand jacket video<small>Phone par hi frame lagao, upload ka intezaar nahi</small></h1>
+  <button id="openVids" type="button">My videos <span id="vidCount">0</span></button>
+</header>
+<main>
+  <section class="card hide" id="installBox">
+    <h2>App install karein</h2>
+    <p class="small" style="margin-top:0">Install karne par WhatsApp, VN ya Gallery mein video par Share dabate hi "Brand jacket" dikhega, aur app bina network ke bhi khulega.</p>
+    <button class="btn primary" id="installBtn" type="button" style="margin-top:10px">Install karein</button>
+  </section>
+  <section class="card">
+    <h2><span class="n">1</span>Video chuniye</h2>
+    <div class="row">
+      <button class="btn primary" id="pickBtn" type="button">Video upload karein</button>
+      <button class="btn ghost" id="camBtn" type="button">Camera se record</button>
+    </div>
+    <input id="pick" type="file" accept="video/*" hidden>
+    <input id="cam" type="file" accept="video/*" capture="environment" hidden>
+    <p class="small" id="vidInfo">Video phone se bahar nahi jaata. Sab kaam isi phone par hota hai.</p>
+  </section>
+
+  <section class="card">
+    <h2><span class="n">2</span>Brand jacket</h2>
+    <label>Format</label>
+    <div class="seg" id="fmt">
+      <button type="button" data-v="auto" aria-pressed="true">Auto</button>
+      <button type="button" data-v="p" aria-pressed="false">Portrait 9:16</button>
+      <button type="button" data-v="l" aria-pressed="false">Landscape 16:9</button>
+    </div>
+    <div id="langRow"><label for="lang">Jacket ki bhasha</label>
+    <select id="lang"></select></div>
+    <p class="small" id="frameNote"></p>
+    <p class="small"><button type="button" id="addFrame" style="background:none;border:0;padding:6px 0;color:#9e0b23;font:600 14px system-ui;text-decoration:underline;min-height:44px">Naya official frame PNG add karein</button></p>
+    <input id="framePick" type="file" accept="image/png" multiple hidden>
+  </section>
+
+  <section class="card">
+    <h2><span class="n">3</span>Seed packet <span class="small" style="margin:0">(optional)</span></h2>
+    <div class="chips" id="packs"></div>
+    <input id="packPick" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+  </section>
+
+  <section class="card">
+    <h2><span class="n">4</span>Farmer details strip <span class="small" style="margin:0">(optional)</span></h2>
+    <div class="row">
+      <div><label for="fName">Farmer ka naam</label><input type="text" id="fName" autocomplete="off"></div>
+      <div><label for="fVillage">Gaon</label><input type="text" id="fVillage" autocomplete="off"></div>
+    </div>
+    <div class="row">
+      <div><label for="fBlock">Block</label><input type="text" id="fBlock" autocomplete="off"></div>
+      <div><label for="fDist">Zila</label><input type="text" id="fDist" autocomplete="off"></div>
+    </div>
+    <p class="small">Farmer ka phone number video par nahi lagta, kyunki video aage share hota hai.</p>
+  </section>
+
+  <section class="card">
+    <h2><span class="n">5</span>Preview</h2>
+    <div class="stage" id="stage"><video id="pv" muted playsinline loop></video><canvas id="ov"></canvas></div>
+    <label for="res">Size</label>
+    <select id="res">
+      <option value="1080">1080p Full HD (WhatsApp, YouTube ke liye)</option>
+      <option value="orig">Original size (4K video 4K hi rahega)</option>
+    </select>
+    <label for="qual">Quality</label>
+    <select id="qual">
+      <option value="high">Best quality (original jaisi)</option>
+      <option value="med">Halki file (WhatsApp ke liye)</option>
+    </select>
+    <div style="margin-top:14px"><button class="btn primary" id="go" type="button" disabled>Brand jacket lagao</button></div>
+    <div id="prog" class="hide">
+      <div class="bar"><i id="barI"></i></div>
+      <div class="row" style="align-items:center"><span class="big" id="pct">0%</span><span class="small" id="eta" style="text-align:right"></span></div>
+      <button class="btn ghost" id="cancel" type="button" style="margin-top:8px">Rokein</button>
+    </div>
+  </section>
+
+  <section class="card hide" id="done">
+    <h2>Taiyaar hai</h2>
+    <video id="outV" controls playsinline style="width:100%;border-radius:12px;background:#000;max-height:60vh"></video>
+    <p class="small" id="outInfo"></p>
+    <div class="acts">
+      <button class="btn primary" id="share" type="button">WhatsApp / share</button>
+      <button class="btn ghost" id="save" type="button">Phone mein save karein</button>
+      <button class="btn ghost" id="drive" type="button">Google Drive mein save karein</button>
+    </div>
+    <p class="small">Drive mein koi bhi Google account chun sakte hain: company, personal ya koi aur. <button type="button" id="driveSwitch" style="background:none;border:0;padding:6px 0;color:#9e0b23;font:600 14px system-ui;text-decoration:underline;min-height:44px">Drive account badlein</button></p>
+    <div class="note hide" id="actNote"></div>
+  </section>
+</main>
+
+<dialog id="vidsDlg">
+  <h2 style="margin-top:0">My videos</h2>
+  <p class="small">Original video ki koi copy app nahi rakhta. Jacket lage video ki copy sirf tab tak rehti hai jab tak aap use phone ya Drive mein save nahi karte, phir apne aap hat jaati hai.</p>
+  <button class="btn ghost" type="button" id="freeSpace">Phone ki jagah khaali karein</button>
+  <p class="small" id="freeNote"></p>
+  <div id="vids"></div>
+  <button class="btn ghost" type="button" id="closeVids" style="margin-top:12px">Band karein</button>
+</dialog>
+
+<dialog id="frameDlg">
+  <h2 style="margin-top:0">Frame kis bhasha ka hai?</h2>
+  <p class="small" id="frameDlgInfo"></p>
+  <label for="frameLang">Bhasha</label>
+  <input type="text" id="frameLang" list="langs" autocomplete="off">
+  <datalist id="langs"><option>Hindi</option><option>Bengali</option><option>Odia</option><option>Telugu</option><option>English</option><option>Assamese</option></datalist>
+  <div class="row" style="margin-top:14px">
+    <button class="btn ghost" type="button" id="frameCancel">Rehne dein</button>
+    <button class="btn primary" type="button" id="frameOk">Save</button>
+  </div>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
