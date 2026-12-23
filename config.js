@@ -1,7 +1,5 @@
 // Settings for the hosted version.
-// googleClientId: the OAuth Web client ID from Google Cloud Console (APIs & Services > Credentials).
-// Leave it empty until it is created; the "Save to Drive" button then explains what is pending.
 export const CONFIG = {
-  googleClientId: '',
+  googleClientId: '99919736407-na4l3dggbtdcvqhmtsfpmph6nhjnpq88.apps.googleusercontent.com',
   driveFolderName: 'NSL Brand Jacketing',
 };
