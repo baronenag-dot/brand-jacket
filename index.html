@@ -54,6 +54,8 @@ select,input[type=text]{width:100%;font:16px system-ui;padding:12px;border:1.5px
 .vid small{color:var(--mut);font-size:13px}
 .vid .mini{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 .vid .mini button{font:600 13px system-ui;border:1.5px solid var(--line);background:#fff;border-radius:10px;padding:7px 10px;min-height:36px}
+.q{display:flex;gap:10px;align-items:center;border-top:1px solid var(--line);padding:8px 0;font-size:14px}.q:first-child{border-top:0}.q b{flex:1;font-weight:600;word-break:break-word}.q span{flex:none;color:var(--mut)}.q span.ok{color:var(--ok);font-weight:700}.q span.bad{color:var(--warn)}.q button{flex:none;border:0;background:none;color:var(--red2);font:600 13px system-ui;min-height:36px;padding:0 4px}
+#queue{margin-top:10px;border:1px solid var(--line);border-radius:12px;padding:4px 12px}
 .tag{font-size:12px;border-radius:99px;padding:2px 8px;background:#eef6f0;color:var(--ok);margin-left:4px}
 dialog{border:0;border-radius:18px;padding:18px;max-width:92vw;width:440px}
 dialog::backdrop{background:rgba(0,0,0,.45)}
@@ -76,12 +78,13 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
   <section class="card">
     <h2><span class="n">1</span>Video chuniye</h2>
     <div class="row">
-      <button class="btn primary" id="pickBtn" type="button">Video upload karein</button>
+      <button class="btn primary" id="pickBtn" type="button">Video upload karein (ek ya kai)</button>
       <button class="btn ghost" id="camBtn" type="button">Camera se record</button>
     </div>
-    <input id="pick" type="file" accept="video/*" hidden>
+    <input id="pick" type="file" accept="video/*" multiple hidden>
     <input id="cam" type="file" accept="video/*" capture="environment" hidden>
-    <p class="small" id="vidInfo">Video phone se bahar nahi jaata. Sab kaam isi phone par hota hai.</p>
+    <p class="small" id="vidInfo">Video phone se bahar nahi jaata. Sab kaam isi phone par hota hai. Ek saath kai video bhi chun sakte hain.</p>
+    <div id="queue" class="hide"></div>
   </section>
 
   <section class="card">
@@ -131,6 +134,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
       <option value="high">Best quality (original jaisi)</option>
       <option value="med">Halki file (WhatsApp ke liye)</option>
     </select>
+    <label class="small" id="autoDriveRow" style="display:flex;gap:10px;align-items:center;font-weight:600;color:var(--ink);margin-top:14px"><input type="checkbox" id="autoDrive" style="width:22px;height:22px;flex:none"> Har video bante hi Google Drive mein save karein</label>
     <div style="margin-top:14px"><button class="btn primary" id="go" type="button" disabled>Brand jacket lagao</button></div>
     <div id="prog" class="hide">
       <div class="bar"><i id="barI"></i></div>

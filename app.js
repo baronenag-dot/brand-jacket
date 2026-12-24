@@ -1,7 +1,7 @@
 import { CONFIG } from './config.js';
 {
 const $ = id => document.getElementById(id);
-const S = { file: null, info: null, fmt: 'auto', lang: '', pack: '', frames: [], packs: [], out: null, outName: '', conv: null, lastVid: null };
+const S = { file: null, info: null, fmt: 'auto', lang: '', pack: '', frames: [], packs: [], out: null, outName: '', conv: null, lastVid: null, queue: [], batchItem: null };
 const SIZES = { p: [1080, 1920], l: [1920, 1080] };
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 let engine = null;
@@ -165,19 +165,52 @@ let installEvt = null;
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('installBox').classList.remove('hide'); });
 $('installBtn').onclick = async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice.catch(() => {}); installEvt = null; $('installBox').classList.add('hide'); };
 $('camBtn').onclick = () => $('cam').click();
-async function takeVideo(f) {
+async function takeVideo(f, keepQueue) {
   if (!f) return;
+  if (!keepQueue) { S.queue = []; renderQueue(); }
   S.file = f; $('done').classList.add('hide');
   const v = $('pv'); if (v.src) URL.revokeObjectURL(v.src);
   v.src = URL.createObjectURL(f);
   await new Promise(r => { v.onloadedmetadata = r; v.onerror = r; });
   S.info = { w: v.videoWidth || 1080, h: v.videoHeight || 1920, dur: v.duration || 0 };
   v.play().catch(() => {});
-  $('vidInfo').textContent = `${clean(f.name) || 'Video'} · ${fmtMB(f.size)} · ${S.info.w}×${S.info.h} · ${fmtTime(S.info.dur)}`;
+  $('vidInfo').textContent = S.queue.length > 1 ? `${S.queue.length} video chune gaye. Preview pehle video ka hai; frame, packet aur settings sab par same lagenge. Farmer ka naam sab par same lagega, isliye alag naam ke liye ek-ek video karein.` : `${clean(f.name) || 'Video'} · ${fmtMB(f.size)} · ${S.info.w}×${S.info.h} · ${fmtTime(S.info.dur)}`;
   preview();
 }
-$('pick').onchange = e => { takeVideo(e.target.files[0]); e.target.value = ''; };
+function takeVideos(list) {
+  list = [...list].filter(f => f && f.size);
+  if (list.length < 2) return takeVideo(list[0]);
+  S.queue = list.map(file => ({ file, state: 'wait', pct: 0, msg: '' }));
+  takeVideo(list[0], true).then(() => { S.queue[0].info = S.info; });
+  renderQueue();
+}
+$('pick').onchange = e => { takeVideos(e.target.files); e.target.value = ''; };
 $('cam').onchange = e => { takeVideo(e.target.files[0]); e.target.value = ''; };
+
+// ---------- keep the phone awake while working ----------
+// A web app can't keep working once the phone puts it in the background, so the screen is kept on while
+// branding or a Drive upload runs, and work picks itself back up when the app comes to the front again.
+let wakeLock = null, busyCount = 0;
+async function wake(on) {
+  try {
+    if (on && !wakeLock && navigator.wakeLock && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+  } catch {}
+}
+const busyStart = () => { busyCount++; wake(true); };
+const busyEnd = () => { busyCount = Math.max(0, busyCount - 1); if (!busyCount) wake(false); };
+const whenVisible = () => document.visibilityState === 'visible' ? Promise.resolve() : new Promise(r => {
+  const f = () => { if (document.visibilityState === 'visible') { document.removeEventListener('visibilitychange', f); r(); } };
+  document.addEventListener('visibilitychange', f);
+});
+let hiddenDuringRun = false, running = false;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') { if (busyCount) wake(true); resumeDrive(); }
+  else if (running) hiddenDuringRun = true;
+});
+addEventListener('online', () => resumeDrive());
 
 // ---------- the jacketing itself: decode → paint → encode, all on the phone ----------
 // The original is read in small pieces straight from the file (never copied or loaded whole).
@@ -192,13 +225,157 @@ async function getBlob(rec) {
   if (rec.opfs) { try { return await (await (await getDir()).getFileHandle(rec.opfs)).getFile(); } catch {} }
   return null;
 }
-$('go').onclick = async () => {
-  if (!S.file) return;
+async function makeTarget(E) {
+  let opfsName = null, fh = null, target;
+  try {
+    const dir = await getDir(); opfsName = 'bj-' + uid() + '.mp4';
+    fh = await dir.getFileHandle(opfsName, { create: true });
+    target = new E.StreamTarget(await fh.createWritable(), { chunked: true, chunkSize: 8 * 1048576 });
+  } catch { await removeOpfs(opfsName); opfsName = null; fh = null; target = new E.BufferTarget(); }
+  return { opfsName, fh, target };
+}
+function setProg(p, t0, extra) {
+  const pc = Math.min(99, Math.max(0, Math.round(p * 100))); $('pct').textContent = pc + '%'; $('barI').style.width = pc + '%';
+  const it = S.batchItem; if (it && it.pct !== pc) { it.pct = pc; renderQueue(); }
+  const el = (performance.now() - t0) / 1000;
+  const pos = S.batchItem ? `Video ${S.queue.indexOf(S.batchItem) + 1}/${S.queue.length} · ` : '';
+  $('eta').textContent = pos + (p > 0.03 ? 'Bacha samay ~' + fmtTime(el / p - el) : 'Shuru ho raha hai…') + (extra ? ' · ' + extra : '');
+}
+const isDecodeErr = e => e && e.name !== 'ConversionCanceledError' && !/quota/i.test(String(e.name) + String(e.message))
+  && /decod|codec|unsupported|not supported|INVALID|EncodingError|NotSupported|OperationError/i.test(String(e.name) + ' ' + String(e.message));
+let cancelFlag = false;
+
+// Fast way: the phone's video chip decodes and encodes, usually faster than the video's length.
+async function jacketFast(E, job) {
+  const { W, H, bitrate, ov, sameShape, t0 } = job;
+  const input = new E.Input({ source: new E.BlobSource(S.file), formats: [E.MP4, E.QTFF, E.WEBM] });
+  const vt = await input.getPrimaryVideoTrack();
+  if (!vt) throw new Error('Video mein picture track nahi mila');
+  if (!(await vt.canDecode().catch(() => false))) { const e = new Error('decoder unsupported ' + vt.codec); e.name = 'NotSupportedError'; throw e; }
+  let fps = 0; try { fps = (await vt.computePacketStats(120)).averagePacketRate; } catch {}
+  const { opfsName, fh, target } = await makeTarget(E);
+  job.opfsName = opfsName;
+  const output = new E.Output({ format: new E.Mp4OutputFormat({ fastStart: opfsName ? false : 'in-memory' }), target });
+  const cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(W, H) : Object.assign(document.createElement('canvas'), { width: W, height: H });
+  const ctx = cv.getContext('2d', { alpha: false });
+  const aac = await E.canEncodeAudio('aac').catch(() => false);
+  const conv = await E.Conversion.init({
+    input, output,
+    video: {
+      codec: 'avc', bitrate, forceTranscode: true, allowTransformationMetadata: false,
+      processedWidth: W, processedHeight: H,
+      // 60 fps camera videos are made at 30 fps: half the work, same look on WhatsApp and YouTube
+      ...(fps > 31 ? { frameRate: 30 } : {}),
+      process: s => {
+        ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+        s.drawWithFit(ctx, { fit: sameShape ? 'cover' : 'contain' });
+        ctx.drawImage(ov, 0, 0);
+        return cv;
+      },
+    },
+    audio: aac ? { codec: 'aac' } : {},
+    showWarnings: false,
+  });
+  if (!conv.isValid) throw new Error('INVALID');
+  S.conv = conv;
+  const hasAudio = !!(await input.getPrimaryAudioTrack().catch(() => null));
+  job.lostAudio = hasAudio && conv.discardedTracks.some(d => d.track.isAudioTrack && d.track.isAudioTrack());
+  conv.onProgress = p => setProg(p, t0);
+  await conv.execute();
+  S.conv = null;
+  return opfsName ? await fh.getFile() : new Blob([output.target.buffer], { type: 'video/mp4' });
+}
+
+// Sure way, for videos the fast way can't read (for example iPhone HEVC / HDR videos in Safari):
+// the phone plays the video silently and each frame gets the jacket; the sound is copied as it is.
+async function jacketByPlayback(E, job) {
+  const { W, H, bitrate, ov, sameShape, t0 } = job;
+  const input = new E.Input({ source: new E.BlobSource(S.file), formats: [E.MP4, E.QTFF, E.WEBM] });
+  let at = await input.getPrimaryAudioTrack().catch(() => null);
+  if (at && at.codec !== 'aac') { job.lostAudio = true; at = null; }
+  let fps = 30; try { const vt = await input.getPrimaryVideoTrack(); fps = (await vt.computePacketStats(120)).averagePacketRate || 30; } catch {}
+  const step = fps > 31 ? 1 / 30 : 0; if (step) fps = 30; // 60 fps videos are made at 30 fps
+  const { opfsName, fh, target } = await makeTarget(E);
+  job.opfsName = opfsName;
+  const output = new E.Output({ format: new E.Mp4OutputFormat({ fastStart: opfsName ? false : 'in-memory' }), target });
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d', { alpha: false });
+  const vsrc = new E.CanvasSource(cv, { codec: 'avc', bitrate, keyFrameInterval: 2 });
+  output.addVideoTrack(vsrc, { frameRate: Math.round(fps) || 30 });
+  let asrc = null; if (at) { asrc = new E.EncodedAudioPacketSource('aac'); output.addAudioTrack(asrc); }
+  await output.start();
+  const audioJob = (async () => {
+    if (!asrc) return;
+    const dc = await at.getDecoderConfig(); const sink = new E.EncodedPacketSink(at); let first = true;
+    for await (const p of sink.packets()) { if (cancelFlag) break; await asrc.add(p, first && dc ? { decoderConfig: dc } : undefined); first = false; }
+    asrc.close();
+  })();
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.setAttribute('playsinline', ''); v.preload = 'auto';
+  v.src = URL.createObjectURL(S.file);
+  try {
+    await new Promise((res, rej) => { v.onloadedmetadata = res; v.onerror = () => rej(new Error('Ye video phone ka player bhi nahi chala paaya')); });
+    const dur = v.duration || (S.info && S.info.dur) || 1;
+    const vw = v.videoWidth, vh = v.videoHeight;
+    const k = sameShape ? Math.max(W / vw, H / vh) : Math.min(W / vw, H / vh);
+    const dw = vw * k, dh = vh * k, dx = (W - dw) / 2, dy = (H - dh) / 2;
+    let inflight = 0, lastT = -1, nextT = 0, drops = 0, seen = 0, rate = 2, waitDrain = null, failed = null, ended = false, poll = 0;
+    const pending = new Set();
+    v.playbackRate = rate;
+    await new Promise((res, rej) => {
+      const fin = () => { if (!ended) { ended = true; clearInterval(poll); res(); } };
+      v.onended = fin;
+      v.onerror = () => { ended = true; clearInterval(poll); rej(new Error('Video beech mein ruk gaya')); };
+      poll = setInterval(() => { if (cancelFlag || failed) fin(); }, 300);
+      const cb = (now, md) => {
+        if (cancelFlag || failed) return fin();
+        const t = md.mediaTime;
+        if (t > lastT + 0.0005 && (!step || t >= nextT - 0.002)) {
+          nextT = t + step;
+          if (lastT >= 0) { seen++; if (t - lastT > 1.6 / fps) drops++; }
+          // if this phone drops frames at double speed, slow down to normal speed for a smooth video
+          if (rate > 1 && seen >= 45) { if (drops / seen > 0.08) { rate = 1; v.playbackRate = 1; } seen = 0; drops = 0; }
+          lastT = t;
+          ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+          ctx.drawImage(v, dx, dy, dw, dh); ctx.drawImage(ov, 0, 0);
+          inflight++;
+          const p = vsrc.add(t, 1 / fps).catch(e => { failed = failed || e; }).finally(() => {
+            inflight--; pending.delete(p);
+            if (waitDrain && inflight < 3) { const w = waitDrain; waitDrain = null; w(); }
+          });
+          pending.add(p);
+          if (inflight > 6 && !v.paused) {
+            v.pause();
+            waitDrain = () => { if (!cancelFlag && !failed) v.play().catch(() => {}); };
+          }
+          setProg(t / dur, t0, 'video play karke');
+        }
+        if (t >= dur - 0.04) return fin();
+        if (!ended) v.requestVideoFrameCallback(cb);
+      };
+      if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return rej(new Error('Ye browser purana hai, Safari ya Chrome update karein'));
+      v.requestVideoFrameCallback(cb);
+      // Safari stops videos in the background; carry on as soon as the app is open again
+      const onVis = () => { if (document.visibilityState === 'visible' && !ended && !waitDrain) v.play().catch(() => {}); };
+      document.addEventListener('visibilitychange', onVis);
+      v.play().catch(e => rej(e));
+    });
+    await Promise.all(pending);
+    if (failed) throw failed;
+    if (cancelFlag) { const e = new Error('cancel'); e.name = 'ConversionCanceledError'; throw e; }
+    vsrc.close(); await audioJob; await output.finalize();
+  } catch (e) { cancelFlag = true; try { await output.cancel(); } catch {} throw e; }
+  finally { v.pause(); URL.revokeObjectURL(v.src); v.removeAttribute('src'); v.load(); }
+  return opfsName ? await fh.getFile() : new Blob([output.target.buffer], { type: 'video/mp4' });
+}
+
+async function jacketCore(tries = 0) {
   let [W, H] = outSize();
-  $('go').disabled = true; $('prog').classList.remove('hide'); $('done').classList.add('hide');
-  $('pct').textContent = '0%'; $('barI').style.width = '0%'; $('eta').textContent = 'Taiyaari…';
+  $('pct').textContent = '0%'; $('barI').style.width = '0%'; $('eta').textContent = 'Taiyaari… Jab tak jacket lag raha hai, app khula rakhein.';
   const t0 = performance.now();
-  let opfsName = null, note = '';
+  const job = { opfsName: null, t0, lostAudio: false };
+  let note = '';
+  cancelFlag = false; hiddenDuringRun = false; running = true; busyStart();
   try {
     const E = await loadEngine();
     if (!('VideoEncoder' in window)) throw new Error('NOENC');
@@ -214,68 +391,130 @@ $('go').onclick = async () => {
     }
     const bitrate = rate(W, H);
     if (!(await E.canEncodeVideo('avc', { width: W, height: H, bitrate }))) throw new Error('NOENC');
-    const input = new E.Input({ source: new E.BlobSource(S.file), formats: [E.MP4, E.QTFF, E.WEBM] });
-    let target, fh = null;
-    try {
-      const dir = await getDir(); opfsName = 'bj-' + uid() + '.mp4';
-      fh = await dir.getFileHandle(opfsName, { create: true });
-      target = new E.StreamTarget(await fh.createWritable(), { chunked: true, chunkSize: 8 * 1048576 });
-    } catch { await removeOpfs(opfsName); opfsName = null; fh = null; target = new E.BufferTarget(); }
-    const output = new E.Output({ format: new E.Mp4OutputFormat({ fastStart: opfsName ? false : 'in-memory' }), target });
-    const ov = await buildOverlay(W, H);
-    const cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(W, H) : Object.assign(document.createElement('canvas'), { width: W, height: H });
-    const ctx = cv.getContext('2d', { alpha: false });
-    const sameShape = S.info && (S.info.w > S.info.h) === (W > H);
-    const aac = await E.canEncodeAudio('aac').catch(() => false);
-    const conv = await E.Conversion.init({
-      input, output,
-      video: {
-        codec: 'avc', bitrate, forceTranscode: true, allowTransformationMetadata: false,
-        processedWidth: W, processedHeight: H,
-        process: s => {
-          ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
-          s.drawWithFit(ctx, { fit: sameShape ? 'cover' : 'contain' });
-          ctx.drawImage(ov, 0, 0);
-          return cv;
-        },
-      },
-      audio: aac ? { codec: 'aac' } : {},
-      showWarnings: false,
-    });
-    if (!conv.isValid) throw new Error('INVALID');
-    S.conv = conv;
-    const hasAudio = !!(await input.getPrimaryAudioTrack().catch(() => null));
-    const lostAudio = hasAudio && conv.discardedTracks.some(d => d.track.isAudioTrack && d.track.isAudioTrack());
-    conv.onProgress = p => {
-      const pc = Math.min(99, Math.round(p * 100)); $('pct').textContent = pc + '%'; $('barI').style.width = pc + '%';
-      const el = (performance.now() - t0) / 1000; if (p > 0.03) $('eta').textContent = 'Bacha samay ~' + fmtTime(el / p - el);
-    };
-    await conv.execute();
+    Object.assign(job, { W, H, bitrate, ov: await buildOverlay(W, H), sameShape: S.info && (S.info.w > S.info.h) === (W > H) });
+    let blob, slow = false;
+    try { blob = await jacketFast(E, job); }
+    catch (e) {
+      S.conv = null;
+      if (!isDecodeErr(e) || cancelFlag || hiddenDuringRun) throw e;
+      await removeOpfs(job.opfsName); job.opfsName = null;
+      slow = true;
+      $('eta').textContent = 'Is video ke liye phone ka sure tareeka: video play karke jacket lag raha hai…';
+      blob = await jacketByPlayback(E, job);
+    }
     const secs = (performance.now() - t0) / 1000;
-    const blob = opfsName ? await fh.getFile() : new Blob([output.target.buffer], { type: 'video/mp4' });
-    finish(blob, secs, { W, H, opfsName, note: [note, lostAudio ? 'Video ki awaaz is phone par nahi jud paayi.' : ''].filter(Boolean).join(' ') });
+    return { ok: true, blob, secs, W, H, opfsName: job.opfsName, note: [note, slow ? 'Ye video phone ke player se bana (iPhone ke HEVC/HDR video ke liye).' : '', job.lostAudio ? 'Video ki awaaz is phone par nahi jud paayi.' : ''].filter(Boolean).join(' ') };
   } catch (err) {
-    $('prog').classList.add('hide');
-    await removeOpfs(opfsName);
     S.conv = null;
-    if (err && err.name === 'ConversionCanceledError') { $('go').disabled = false; return; }
+    await removeOpfs(job.opfsName);
+    if (err && err.name === 'ConversionCanceledError' && !hiddenDuringRun) return { cancel: true };
+    // The phone pauses or stops a web app in the background. Start again by itself once the app is open.
+    if (hiddenDuringRun && tries < 2) {
+      $('eta').textContent = 'App band/minimise hone se phone ne kaam rok diya. App kholte hi dobara shuru hoga.';
+      running = false; busyEnd();
+      await whenVisible();
+      return await jacketCore(tries + 1);
+    }
     const quota = err && /quota/i.test(String(err.name) + String(err.message));
-    const msg = err && err.message === 'NOENC'
+    return { error: err && err.message === 'NOENC'
       ? 'Is browser mein fast video banane ka feature nahi mila. Android par Chrome, ya iPhone par Safari (iOS 17 ya naya) update karke try karein.'
       : quota ? 'Phone mein jagah kam hai. "My videos" mein "Phone ki jagah khaali karein" dabayein ya "1080p" chun kar dobara try karein.'
-      : 'Ye video process nahi ho paaya. Phone ke camera ka MP4 ya MOV video try karein. (' + ((err && err.message) || err) + ')';
-    showNote(msg);
-    $('go').disabled = false;
-  }
-  S.conv = null;
-};
-$('cancel').onclick = () => { if (S.conv) S.conv.cancel(); };
-
-function fileName() {
-  const pk = S.packs.find(p => p.id === S.pack);
-  return clean([$('fName').value, pk && pk.name, S.lang, today()].filter(Boolean).join(' ')) + '.mp4';
+      : 'Ye video process nahi ho paaya. (' + ((err && err.message) || err) + ')' };
+  } finally { if (running) { running = false; busyEnd(); } }
 }
-async function finish(blob, secs, o) {
+
+// One video, or a batch: many videos picked at once get the same frame, packet and settings,
+// made one after another (one at a time is fastest and safest on a phone), each saved as it finishes.
+const autoDriveOn = () => !inClaude && !!CONFIG.googleClientId && $('autoDrive').checked;
+let batchStop = false;
+async function runJobs() {
+  if (!S.file) return;
+  const autoDrive = autoDriveOn();
+  $('go').disabled = true;
+  if (autoDrive) { try { await getToken(); } catch { showNote('Google sign-in nahi hua, isliye videos Drive mein apne aap nahi jayenge. Baad mein "Drive" dabakar bhej sakte hain.'); } }
+  $('prog').classList.remove('hide'); $('done').classList.add('hide');
+  batchStop = false;
+  if (S.queue.length < 2) {
+    const r = await jacketCore(0);
+    $('prog').classList.add('hide'); $('go').disabled = false;
+    if (r.ok) { const rec = await finish(r.blob, r.secs, r); if (autoDrive && token) queueDrive(rec, t => { $('drive').textContent = t; }); }
+    else if (r.error) showNote(r.error);
+    return;
+  }
+  for (let i = 0; i < S.queue.length; i++) {
+    const it = S.queue[i];
+    if (it.state === 'done') continue;
+    if (batchStop) break;
+    it.state = 'run'; it.pct = 0; it.msg = ''; S.file = it.file; S.info = it.info || await probe(it.file); it.info = S.info; S.batchItem = it;
+    renderQueue();
+    const r = await jacketCore(0);
+    if (r.ok) {
+      const rec = await finish(r.blob, r.secs, r, it, i + 1);
+      it.state = 'done'; it.rec = rec; it.msg = fmtMB(r.blob.size) + ' · ' + fmtTime(r.secs);
+      if (autoDrive && token) queueDrive(rec, t => { it.msg = t; renderQueue(); });
+    } else if (r.cancel) { it.state = 'wait'; break; }
+    else { it.state = 'fail'; it.msg = r.error.replace(/^Ye video process nahi ho paaya\. /, ''); }
+    renderQueue();
+  }
+  S.batchItem = null; $('prog').classList.add('hide'); $('go').disabled = false;
+  const done = S.queue.filter(x => x.state === 'done').length, bad = S.queue.filter(x => x.state === 'fail').length;
+  alertBox(`${done} video taiyaar${bad ? ', ' + bad + ' nahi bane' : ''}. Sab "My videos" mein bhi hain.`);
+  renderQueue();
+}
+function probe(f) {
+  return new Promise(res => {
+    const v = document.createElement('video'); v.preload = 'metadata'; v.muted = true; v.src = URL.createObjectURL(f);
+    const done = () => { const i = { w: v.videoWidth || 1080, h: v.videoHeight || 1920, dur: v.duration || 0 }; URL.revokeObjectURL(v.src); res(i); };
+    v.onloadedmetadata = done; v.onerror = done;
+  });
+}
+const qState = it => it.state === 'run' ? (it.pct || 0) + '%' : it.state === 'done' ? (it.msg && /Drive|%/.test(it.msg) ? it.msg : '✓ ' + (it.msg || 'taiyaar')) : it.state === 'fail' ? 'Nahi bana: ' + (it.msg || '') : 'Line mein';
+function renderQueue() {
+  const q = $('queue');
+  if (S.queue.length < 2) { q.classList.add('hide'); $('go').textContent = 'Brand jacket lagao'; return; }
+  q.classList.remove('hide');
+  const left = S.queue.filter(x => x.state !== 'done').length;
+  $('go').textContent = left ? `${left} video par brand jacket lagao` : 'Sab video taiyaar';
+  const ready = S.queue.filter(x => x.state === 'done' && x.rec && (x.rec.blob || x.rec.opfs)).length;
+  q.innerHTML = S.queue.map((it, i) => `<div class="q"><b>${i + 1}. ${clean(it.file.name).replace(/[&<>"']/g, '') || 'Video'}</b><span class="${it.state === 'done' ? 'ok' : it.state === 'fail' ? 'bad' : ''}">${qState(it).replace(/[&<>"']/g, '')}</span>${it.state !== 'run' && !running ? `<button type="button" data-qdel="${i}" aria-label="Hatayein">✕</button>` : ''}</div>`).join('')
+    + (ready ? `<div class="q"><button type="button" id="saveAll" class="btn ghost" style="font-size:16px;min-height:48px;color:var(--ink)">${ready} video phone mein save / share karein</button></div>` : '');
+}
+$('queue').onclick = async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.id === 'saveAll') return saveAll();
+  if (b.dataset.qdel) {
+    S.queue.splice(+b.dataset.qdel, 1);
+    if (!S.queue.length) { S.file = null; preview(); }
+    else if (!S.queue.some(x => x.file === S.file)) takeVideo(S.queue[0].file, true);
+    renderQueue();
+  }
+};
+// All finished videos at once: on iPhone one share sheet ("Save videos" puts them in Photos),
+// on Android a download for each.
+async function saveAll() {
+  const recs = S.queue.filter(x => x.state === 'done' && x.rec && (x.rec.blob || x.rec.opfs)).map(x => x.rec);
+  const files = [];
+  for (const r of recs) { const b = await getBlob(r); if (b) files.push(new File([b], r.name, { type: 'video/mp4' })); }
+  if (!files.length) return;
+  let shared = false;
+  try { if (isIOS && navigator.canShare && navigator.canShare({ files })) { await navigator.share({ files }); shared = true; } } catch (e) { if (e && e.name === 'AbortError') return; }
+  if (!shared) for (const f of files) { await saveBlob(f, f.name); await sleep(700); }
+  for (const r of recs) await dropCopy(r);
+  alertBox(isIOS ? 'iPhone par "Save Videos" dabane se sab Photos mein chale jaate hain.' : files.length + ' video save ho gaye.');
+  renderQueue();
+}
+$('go').onclick = () => runJobs();
+$('cancel').onclick = () => { batchStop = true; cancelFlag = true; hiddenDuringRun = false; if (S.conv) S.conv.cancel(); };
+
+function fileName(n) {
+  const pk = S.packs.find(p => p.id === S.pack);
+  return clean([$('fName').value, pk && pk.name, S.lang, today(), n ? String(n) : ''].filter(Boolean).join(' ')) + '.mp4';
+}
+async function finish(blob, secs, o, item, n) {
+  if (item) {
+    const rec = { id: uid(), name: fileName(n), size: blob.size, date: Date.now(), lang: S.lang, opfs: o.opfsName, blob: o.opfsName ? null : blob, drive: null };
+    await DB.put('videos', rec).catch(() => {}); refreshCount(); return rec;
+  }
   $('prog').classList.add('hide'); $('go').disabled = false;
   S.out = blob; S.outName = fileName();
   const ov = $('outV'); if (ov.src) URL.revokeObjectURL(ov.src); ov.src = URL.createObjectURL(blob);
@@ -289,6 +528,7 @@ async function finish(blob, secs, o) {
   await DB.put('videos', rec).catch(() => {});
   refreshCount();
   setupActions();
+  return rec;
 }
 
 // ---------- save / share / Drive ----------
@@ -379,17 +619,45 @@ async function folderId() {
   return id;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-async function driveSave(rec, say) {
+// Sends the whole rest of the file in one go (fastest), with live % and speed. If the network or the phone
+// breaks it, it asks Google how much arrived and carries on from there, by itself, as soon as the app is open.
+function putRest(url, blob, start, total, onProg) {
+  return new Promise(res => {
+    const x = new XMLHttpRequest();
+    x.open('PUT', url);
+    x.setRequestHeader('Content-Range', `bytes ${start}-${total - 1}/${total}`);
+    x.upload.onprogress = e => onProg(start + e.loaded);
+    x.onload = () => res({ status: x.status, text: x.responseText, range: x.getResponseHeader('Range') });
+    x.onerror = x.onabort = x.ontimeout = () => res(null);
+    x.send(blob.slice(start, total));
+  });
+}
+const driveBusy = new Set();
+const drivePending = new Map();
+function resumeDrive() {
+  if (navigator.onLine === false) return;
+  for (const p of drivePending.values()) if (!driveBusy.has(p.rec.id)) driveSave(p.rec, p.say, true);
+}
+// Several finished videos go to Drive one after another, so each gets the full network speed.
+let driveChain = Promise.resolve();
+function queueDrive(rec, say) {
+  say('Drive ke liye line mein');
+  driveChain = driveChain.then(() => driveSave(rec, say)).catch(() => {});
+}
+async function driveSave(rec, say, auto) {
   if (inClaude) { showNote('Drive mein seedha save app ke apne link par chalega. Is preview mein abhi "Phone mein save karein" use karein.'); return; }
   if (!CONFIG.googleClientId) { showNote('Drive save ke liye Google ki ek baar ki setup baaki hai (Client ID). Tab tak Android par "WhatsApp / share" dabakar "Drive" chun sakte hain.'); return; }
   if (rec.drive && rec.drive.link) { showNote(`Ye video pehle se Drive mein hai: <a href="${rec.drive.link}" target="_blank" rel="noopener">Drive mein kholein</a>`, true); return; }
+  if (driveBusy.has(rec.id)) return;
   const blob = await getBlob(rec) || (S.lastVid && S.lastVid.id === rec.id ? S.out : null);
   if (!blob) { showNote('Is video ki copy app mein ab nahi hai (phone mein save ho chuka). Drive ke liye phone se dobara upload karke jacket lagayein.'); return; }
   const total = blob.size;
+  driveBusy.add(rec.id); drivePending.set(rec.id, { rec, say }); busyStart();
   try {
-    say('Google se jud rahe hain…');
     let url = rec.drive && rec.drive.uploadUrl;
+    let ask = !!(auto || url);
     if (!url) {
+      say('Google se jud rahe hain…');
       const parent = await folderId();
       const r = await gfetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,webViewLink', {
         method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': 'video/mp4', 'X-Upload-Content-Length': String(total) },
@@ -399,40 +667,56 @@ async function driveSave(rec, say) {
       if (!r.ok || !url) throw new Error('Upload shuru nahi hua (' + r.status + ')');
       rec.drive = { uploadUrl: url }; DB.put('videos', rec).catch(() => {});
     }
-    let start = await uploadedSoFar(url, total), fails = 0, chunk = 1048576;
+    let fails = 0;
     while (true) {
-      if (start >= total) break;
-      const end = Math.min(start + chunk, total);
-      say(`Drive par ja raha hai ${Math.round(start / total * 100)}%`);
-      let r;
-      try { r = await fetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes ${start}-${end - 1}/${total}` }, body: blob.slice(start, end) }); }
-      catch { r = null; }
-      if (r && (r.status === 200 || r.status === 201)) { const j = await r.json(); return driveDone(rec, j, say); }
-      if (r && r.status === 308) { const rg = r.headers.get('Range'); start = rg ? +rg.split('-')[1] + 1 : end; fails = 0; if (chunk < 8388608) chunk *= 2; continue; }
+      const start = ask ? await uploadedSoFar(url, total) : 0;
+      ask = true;
+      if (start === null) {
+        if (document.visibilityState !== 'visible') { await whenVisible(); continue; }
+        if (++fails > 8) throw new Error('Network bahut kamzor hai');
+        say(`Network ruka, phir se koshish… (${fails})`); await sleep(Math.min(20000, 1000 * 2 ** fails)); continue;
+      }
+      if (start === -404) { rec.drive = null; DB.put('videos', rec).catch(() => {}); throw new Error('Upload ki muddat khatam, dobara dabayein'); }
+      if (start >= total) {
+        const r = await fetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes */${total}` } });
+        if (r.ok) return driveDone(rec, await r.json(), say);
+        throw new Error('Upload poora nahi hua (' + r.status + ')');
+      }
+      const tA = performance.now(), from = Math.max(0, start);
+      let lastShow = 0;
+      const r = await putRest(url, blob, from, total, sent => {
+        const now = performance.now(); if (now - lastShow < 400) return; lastShow = now;
+        const mbps = (sent - from) / 1048576 / ((now - tA) / 1000);
+        const left = mbps > 0 ? (total - sent) / 1048576 / mbps : 0;
+        say(`Drive par ja raha hai ${Math.round(sent / total * 100)}% · ${mbps.toFixed(1)} MB/s${left > 2 ? ' · ~' + fmtTime(left) : ''}`);
+      });
+      if (r && (r.status === 200 || r.status === 201)) { drivePending.delete(rec.id); return driveDone(rec, JSON.parse(r.text), say); }
       if (r && r.status === 404) { rec.drive = null; DB.put('videos', rec).catch(() => {}); throw new Error('Upload ki muddat khatam, dobara dabayein'); }
-      fails++; chunk = 1048576;
+      if (r && r.status === 308) { fails = 0; continue; }
+      // Broken off. In the background the phone stops it: wait for the app to be open again, then carry on.
+      if (document.visibilityState !== 'visible') { say('App minimise hai, upload ruka. App kholte hi wahi se aage badhega.'); await whenVisible(); fails = 0; continue; }
+      fails++;
       if (fails > 8) throw new Error('Network bahut kamzor hai');
       say(`Network ruka, phir se koshish… (${fails})`);
-      await sleep(Math.min(30000, 1500 * 2 ** fails));
-      start = await uploadedSoFar(url, total);
+      await sleep(Math.min(20000, 1000 * 2 ** fails));
     }
-    const r = await fetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes */${total}` } });
-    if (r.ok) return driveDone(rec, await r.json(), say);
-    throw new Error('Upload poora nahi hua (' + r.status + ')');
   } catch (e) {
     say('Google Drive mein save karein');
     showNote('Drive save ruk gaya: ' + e.message + '. Dobara dabane par wahi se aage badhega.');
-  }
+    if (/muddat/.test(e.message)) drivePending.delete(rec.id);
+  } finally { driveBusy.delete(rec.id); busyEnd(); }
 }
 async function uploadedSoFar(url, total) {
   try {
     const r = await fetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes */${total}` } });
     if (r.status === 308) { const rg = r.headers.get('Range'); return rg ? +rg.split('-')[1] + 1 : 0; }
     if (r.ok) return total;
+    if (r.status === 404) return -404;
   } catch {}
-  return 0;
+  return null;
 }
 function driveDone(rec, j, say) {
+  drivePending.delete(rec.id);
   rec.drive = { id: j.id, link: j.webViewLink || `https://drive.google.com/file/d/${j.id}/view` };
   removeOpfs(rec.opfs); rec.blob = null; rec.opfs = null; rec.cleared = true;
   DB.put('videos', rec).catch(() => {});
@@ -487,21 +771,31 @@ $('freeSpace').onclick = async () => {
   for (const p of pk) { const img = await imgFrom(p.blob).catch(() => null); if (img) S.packs.push({ ...p, img, url: img.src }); }
   if (S.packs[0]) S.pack = S.packs[0].id;
   renderLangs(); renderPacks(); preview(); refreshCount();
+  if (inClaude || !CONFIG.googleClientId) $('autoDriveRow').classList.add('hide');
+  else { try { $('autoDrive').checked = localStorage.getItem('bj-autodrive') === '1'; } catch {} setTimeout(() => loadGis().catch(() => {}), 800); }
+  $('autoDrive').onchange = e => { try { localStorage.setItem('bj-autodrive', e.target.checked ? '1' : '0'); } catch {} };
   setTimeout(loadEngine, 300);
   // A video shared from WhatsApp, VN, Gallery etc. (Android, after "Install app")
   if (new URLSearchParams(location.search).has('shared') && 'caches' in window) {
     try {
-      const c = await caches.open('bj-share'), r = await c.match('shared-video');
-      if (r) {
+      const c = await caches.open('bj-share'), files = [];
+      for (const req of await c.keys()) {
+        const r = await c.match(req); if (!r) continue;
         const name = decodeURIComponent(r.headers.get('x-name') || 'Shared video.mp4');
         const blob = await r.blob();
-        takeVideo(new File([blob], name, { type: blob.type || 'video/mp4' }));
+        files.push({ i: +(r.headers.get('x-i') || 0), f: new File([blob], name, { type: blob.type || 'video/mp4' }) });
       }
+      if (files.length) takeVideos(files.sort((a, b) => a.i - b.i).map(x => x.f));
     } catch {}
     history.replaceState(null, '', location.pathname);
   } else if ('caches' in window) caches.delete('bj-share').catch(() => {});
   // remove leftovers of any run that was interrupted
   try { const v = await DB.all('videos'); for await (const n of (await getDir()).keys()) if (n.startsWith('bj-') && !v.some(x => x.opfs === n)) await removeOpfs(n); } catch {}
-  if ('serviceWorker' in navigator && !inClaude) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && !inClaude) {
+    // pick up a new version of the app by itself, when nothing is in progress
+    const had = !!navigator.serviceWorker.controller; let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !reloaded && !busyCount && !S.file) { reloaded = true; location.reload(); } });
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
 })();
 }

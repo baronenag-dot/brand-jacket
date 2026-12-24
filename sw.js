@@ -1,7 +1,7 @@
 // Keeps the app working offline after the first visit, and receives videos shared from other apps.
-const C = 'bj-v3';
+const C = 'bj-v5';
 const FILES = ['./', 'index.html', 'app.js', 'engine.js', 'config.js', 'manifest.webmanifest', 'frames.json', 'packets.json', 'packet-raja-nj7005.webp', 'frame-hindi-portrait.png', 'frame-hindi-landscape.png', 'icon-192.png', 'icon-512.png'];
-self.addEventListener('install', e => e.waitUntil(caches.open(C).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
+self.addEventListener('install', e => e.waitUntil(caches.open(C).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== C && x !== 'bj-share').map(x => caches.delete(x)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
@@ -9,10 +9,14 @@ self.addEventListener('fetch', e => {
     e.respondWith((async () => {
       try {
         const fd = await e.request.formData();
-        const f = fd.getAll('video').find(x => x && x.size);
-        if (f) {
+        const list = fd.getAll('video').filter(x => x && x.size);
+        if (list.length) {
+          await caches.delete('bj-share');
           const c = await caches.open('bj-share');
-          await c.put('shared-video', new Response(f, { headers: { 'content-type': f.type || 'video/mp4', 'x-name': encodeURIComponent(f.name || 'Shared video.mp4') } }));
+          for (let i = 0; i < list.length; i++) {
+            const f = list[i];
+            await c.put('shared-video-' + i, new Response(f, { headers: { 'content-type': f.type || 'video/mp4', 'x-name': encodeURIComponent(f.name || 'Shared video.mp4'), 'x-i': String(i) } }));
+          }
         }
       } catch {}
       return Response.redirect('./?shared=1', 303);
