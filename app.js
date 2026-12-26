@@ -225,14 +225,38 @@ async function getBlob(rec) {
   if (rec.opfs) { try { return await (await (await getDir()).getFileHandle(rec.opfs)).getFile(); } catch {} }
   return null;
 }
+function workerWriter(name) {
+  const w = new Worker('opfs-writer.js'); let n = 0; const wait = new Map();
+  w.onmessage = e => { const p = wait.get(e.data.id); if (!p) return; wait.delete(e.data.id); e.data.ok ? p.res() : p.rej(new Error(e.data.err)); };
+  w.onerror = e => { for (const p of wait.values()) p.rej(new Error('writer ' + (e.message || 'error'))); wait.clear(); };
+  const call = (m, tr) => new Promise((res, rej) => { m.id = ++n; wait.set(m.id, { res, rej }); w.postMessage(m, tr || []); });
+  return {
+    open: () => call({ t: 'open', name }),
+    stream: new WritableStream({
+      write: async ch => { const b = ch.data.slice(); await call({ t: 'w', buf: b.buffer, pos: ch.position }, [b.buffer]); },
+      close: async () => { await call({ t: 'close' }); w.terminate(); },
+      abort: () => w.terminate(),
+    }),
+  };
+}
+// The finished video is written piece by piece into the phone's private app storage, never held whole in memory.
 async function makeTarget(E) {
-  let opfsName = null, fh = null, target;
-  try {
-    const dir = await getDir(); opfsName = 'bj-' + uid() + '.mp4';
-    fh = await dir.getFileHandle(opfsName, { create: true });
-    target = new E.StreamTarget(await fh.createWritable(), { chunked: true, chunkSize: 8 * 1048576 });
-  } catch { await removeOpfs(opfsName); opfsName = null; fh = null; target = new E.BufferTarget(); }
-  return { opfsName, fh, target };
+  const dir = await getDir().catch(() => null);
+  const opfsName = 'bj-' + uid() + '.mp4';
+  if (dir) {
+    try {
+      const fh = await dir.getFileHandle(opfsName, { create: true });
+      if (typeof fh.createWritable === 'function') {
+        return { opfsName, fh, target: new E.StreamTarget(await fh.createWritable(), { chunked: true, chunkSize: 8 * 1048576 }) };
+      }
+      if (typeof Worker !== 'undefined') {
+        const ww = workerWriter(opfsName); await ww.open();
+        return { opfsName, fh, target: new E.StreamTarget(ww.stream, { chunked: true, chunkSize: 8 * 1048576 }) };
+      }
+    } catch {}
+    await removeOpfs(opfsName);
+  }
+  return { opfsName: null, fh: null, target: new E.BufferTarget() };
 }
 function setProg(p, t0, extra) {
   const pc = Math.min(99, Math.max(0, Math.round(p * 100))); $('pct').textContent = pc + '%'; $('barI').style.width = pc + '%';
@@ -255,7 +279,7 @@ async function jacketFast(E, job) {
   let fps = 0; try { fps = (await vt.computePacketStats(120)).averagePacketRate; } catch {}
   const { opfsName, fh, target } = await makeTarget(E);
   job.opfsName = opfsName;
-  const output = new E.Output({ format: new E.Mp4OutputFormat({ fastStart: opfsName ? false : 'in-memory' }), target });
+  const output = new E.Output({ format: new E.Mp4OutputFormat({ fastStart: false }), target });
   const cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(W, H) : Object.assign(document.createElement('canvas'), { width: W, height: H });
   const ctx = cv.getContext('2d', { alpha: false });
   const aac = await E.canEncodeAudio('aac').catch(() => false);
@@ -280,8 +304,15 @@ async function jacketFast(E, job) {
   S.conv = conv;
   const hasAudio = !!(await input.getPrimaryAudioTrack().catch(() => null));
   job.lostAudio = hasAudio && conv.discardedTracks.some(d => d.track.isAudioTrack && d.track.isAudioTrack());
-  conv.onProgress = p => setProg(p, t0);
-  await conv.execute();
+  let lastP = -1, lastPT = performance.now(), stalled = false;
+  conv.onProgress = p => { if (p !== lastP) { lastP = p; lastPT = performance.now(); } setProg(p, t0); };
+  const dog = setInterval(() => {
+    if (document.visibilityState !== 'visible') { lastPT = performance.now(); return; }
+    if (performance.now() - lastPT > 40000) { stalled = true; conv.cancel(); }
+  }, 3000);
+  try { await conv.execute(); }
+  catch (e) { if (stalled) { const er = new Error('stalled'); er.name = 'NotSupportedError'; throw er; } throw e; }
+  finally { clearInterval(dog); }
   S.conv = null;
   return opfsName ? await fh.getFile() : new Blob([output.target.buffer], { type: 'video/mp4' });
 }
@@ -293,11 +324,12 @@ async function jacketByPlayback(E, job) {
   const input = new E.Input({ source: new E.BlobSource(S.file), formats: [E.MP4, E.QTFF, E.WEBM] });
   let at = await input.getPrimaryAudioTrack().catch(() => null);
   if (at && at.codec !== 'aac') { job.lostAudio = true; at = null; }
-  let fps = 30; try { const vt = await input.getPrimaryVideoTrack(); fps = (await vt.computePacketStats(120)).averagePacketRate || 30; } catch {}
+  let fps = 30, vdur = 0;
+  try { const vt = await input.getPrimaryVideoTrack(); fps = (await vt.computePacketStats(120)).averagePacketRate || 30; vdur = await vt.computeDuration(); } catch {}
   const step = fps > 31 ? 1 / 30 : 0; if (step) fps = 30; // 60 fps videos are made at 30 fps
   const { opfsName, fh, target } = await makeTarget(E);
   job.opfsName = opfsName;
-  const output = new E.Output({ format: new E.Mp4OutputFormat({ fastStart: opfsName ? false : 'in-memory' }), target });
+  const output = new E.Output({ format: new E.Mp4OutputFormat({ fastStart: false }), target });
   const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   const ctx = cv.getContext('2d', { alpha: false });
   const vsrc = new E.CanvasSource(cv, { codec: 'avc', bitrate, keyFrameInterval: 2 });
@@ -315,18 +347,28 @@ async function jacketByPlayback(E, job) {
   v.src = URL.createObjectURL(S.file);
   try {
     await new Promise((res, rej) => { v.onloadedmetadata = res; v.onerror = () => rej(new Error('Ye video phone ka player bhi nahi chala paaya')); });
-    const dur = v.duration || (S.info && S.info.dur) || 1;
+    const dur = (vdur > 0 && v.duration ? Math.min(vdur, v.duration) : vdur || v.duration) || (S.info && S.info.dur) || 1;
+    const endAt = dur - 1.5 / fps;
     const vw = v.videoWidth, vh = v.videoHeight;
     const k = sameShape ? Math.max(W / vw, H / vh) : Math.min(W / vw, H / vh);
     const dw = vw * k, dh = vh * k, dx = (W - dw) / 2, dy = (H - dh) / 2;
-    let inflight = 0, lastT = -1, nextT = 0, drops = 0, seen = 0, rate = 2, waitDrain = null, failed = null, ended = false, poll = 0;
+    let inflight = 0, lastT = -1, nextT = 0, drops = 0, seen = 0, rate = 2, waitDrain = null, failed = null, ended = false, poll = 0, lastCT = -1, lastCTAt = performance.now();
     const pending = new Set();
     v.playbackRate = rate;
     await new Promise((res, rej) => {
       const fin = () => { if (!ended) { ended = true; clearInterval(poll); res(); } };
       v.onended = fin;
       v.onerror = () => { ended = true; clearInterval(poll); rej(new Error('Video beech mein ruk gaya')); };
-      poll = setInterval(() => { if (cancelFlag || failed) fin(); }, 300);
+      // watchdog: finish if the player reached the end, restart it if it got stuck
+      poll = setInterval(() => {
+        if (cancelFlag || failed || v.ended) return fin();
+        if (v.paused || waitDrain || document.visibilityState !== 'visible') { lastCTAt = performance.now(); return; }
+        if (v.currentTime !== lastCT) { lastCT = v.currentTime; lastCTAt = performance.now(); return; }
+        if (performance.now() - lastCTAt > 4000) {
+          if (lastT >= endAt - 0.6 || v.currentTime >= dur - 0.6) return fin();
+          lastCTAt = performance.now(); v.play().catch(() => {});
+        }
+      }, 400);
       const cb = (now, md) => {
         if (cancelFlag || failed) return fin();
         const t = md.mediaTime;
@@ -334,7 +376,13 @@ async function jacketByPlayback(E, job) {
           nextT = t + step;
           if (lastT >= 0) { seen++; if (t - lastT > 1.6 / fps) drops++; }
           // if this phone drops frames at double speed, slow down to normal speed for a smooth video
-          if (rate > 1 && seen >= 45) { if (drops / seen > 0.08) { rate = 1; v.playbackRate = 1; } seen = 0; drops = 0; }
+          // speed ladder: faster while the phone keeps every frame, slower as soon as it starts dropping
+          if (seen >= 45) {
+            const dr = drops / seen, R = [1, 1.5, 2, 3], i = R.indexOf(rate);
+            if (dr > 0.06 && i > 0) rate = R[i - 1]; else if (dr < 0.01 && i < R.length - 1 && seen >= 90) rate = R[i + 1];
+            else if (dr >= 0.01) { seen = 0; drops = 0; }
+            if (v.playbackRate !== rate) { v.playbackRate = rate; seen = 0; drops = 0; }
+          }
           lastT = t;
           ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
           ctx.drawImage(v, dx, dy, dw, dh); ctx.drawImage(ov, 0, 0);
@@ -350,7 +398,7 @@ async function jacketByPlayback(E, job) {
           }
           setProg(t / dur, t0, 'video play karke');
         }
-        if (t >= dur - 0.04) return fin();
+        if (t >= endAt) return fin();
         if (!ended) v.requestVideoFrameCallback(cb);
       };
       if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return rej(new Error('Ye browser purana hai, Safari ya Chrome update karein'));
@@ -380,7 +428,7 @@ async function jacketCore(tries = 0) {
     const E = await loadEngine();
     if (!('VideoEncoder' in window)) throw new Error('NOENC');
     const light = $('qual').value === 'med';
-    const rate = (w, h) => Math.min(40e6, (light ? 4e6 : 10e6) * Math.pow(w * h / (1920 * 1080), 0.9));
+    const rate = (w, h) => Math.min(40e6, (light ? 4e6 : 8e6) * Math.pow(w * h / (1920 * 1080), 0.9));
     if ($('res').value === 'orig' && S.info) {
       const k = Math.max(S.info.w, S.info.h) / Math.max(W, H);
       if (k > 1.05) {
@@ -441,9 +489,12 @@ async function runJobs() {
     else if (r.error) showNote(r.error);
     return;
   }
+  const made = new Map((await DB.all('videos')).filter(v => v.src).map(v => [v.src, v]));
   for (let i = 0; i < S.queue.length; i++) {
     const it = S.queue[i];
     if (it.state === 'done') continue;
+    const old = made.get(srcKey(it.file));
+    if (old) { it.state = 'done'; it.rec = old; it.msg = old.drive && old.drive.link ? 'pehle ban chuka, Drive mein hai' : 'pehle ban chuka'; renderQueue(); continue; }
     if (batchStop) break;
     it.state = 'run'; it.pct = 0; it.msg = ''; S.file = it.file; S.info = it.info || await probe(it.file); it.info = S.info; S.batchItem = it;
     renderQueue();
@@ -452,6 +503,7 @@ async function runJobs() {
       const rec = await finish(r.blob, r.secs, r, it, i + 1);
       it.state = 'done'; it.rec = rec; it.msg = fmtMB(r.blob.size) + ' · ' + fmtTime(r.secs);
       if (autoDrive && token) queueDrive(rec, t => { it.msg = t; renderQueue(); });
+      await sleep(400);
     } else if (r.cancel) { it.state = 'wait'; break; }
     else { it.state = 'fail'; it.msg = r.error.replace(/^Ye video process nahi ho paaya\. /, ''); }
     renderQueue();
@@ -510,9 +562,10 @@ function fileName(n) {
   const pk = S.packs.find(p => p.id === S.pack);
   return clean([$('fName').value, pk && pk.name, S.lang, today(), n ? String(n) : ''].filter(Boolean).join(' ')) + '.mp4';
 }
+const srcKey = f => [f.name, f.size, f.lastModified, S.lang, S.pack, S.fmt, $('res').value, $('qual').value].join('|');
 async function finish(blob, secs, o, item, n) {
   if (item) {
-    const rec = { id: uid(), name: fileName(n), size: blob.size, date: Date.now(), lang: S.lang, opfs: o.opfsName, blob: o.opfsName ? null : blob, drive: null };
+    const rec = { id: uid(), name: fileName(n), size: blob.size, date: Date.now(), lang: S.lang, opfs: o.opfsName, blob: o.opfsName ? null : blob, drive: null, src: srcKey(item.file) };
     await DB.put('videos', rec).catch(() => {}); refreshCount(); return rec;
   }
   $('prog').classList.add('hide'); $('go').disabled = false;
@@ -523,7 +576,7 @@ async function finish(blob, secs, o, item, n) {
   $('outInfo').textContent = `${S.outName} · ${fmtMB(blob.size)} · ${o.W}×${o.H} · ${fmtTime(secs)} mein bana` + (speed >= 1.1 ? ` (video ki lambai se ${speed.toFixed(1)} guna tez)` : '') + (o.note ? '. ' + o.note : '');
   $('done').classList.remove('hide'); $('actNote').classList.add('hide');
   $('done').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  const rec = { id: uid(), name: S.outName, size: blob.size, date: Date.now(), lang: S.lang, opfs: o.opfsName, blob: o.opfsName ? null : blob, drive: null };
+  const rec = { id: uid(), name: S.outName, size: blob.size, date: Date.now(), lang: S.lang, opfs: o.opfsName, blob: o.opfsName ? null : blob, drive: null, src: S.file ? srcKey(S.file) : '' };
   S.lastVid = rec;
   await DB.put('videos', rec).catch(() => {});
   refreshCount();
@@ -626,9 +679,13 @@ function putRest(url, blob, start, total, onProg) {
     const x = new XMLHttpRequest();
     x.open('PUT', url);
     x.setRequestHeader('Content-Range', `bytes ${start}-${total - 1}/${total}`);
-    x.upload.onprogress = e => onProg(start + e.loaded);
-    x.onload = () => res({ status: x.status, text: x.responseText, range: x.getResponseHeader('Range') });
-    x.onerror = x.onabort = x.ontimeout = () => res(null);
+    // if the network goes quiet (often right at 97–100%), stop waiting and ask Google how much arrived
+    let quiet = 0;
+    const arm = ms => { clearTimeout(quiet); quiet = setTimeout(() => x.abort(), ms); };
+    x.upload.onprogress = e => { onProg(start + e.loaded); arm(e.loaded >= e.total ? 60000 : 45000); };
+    x.onload = () => { clearTimeout(quiet); res({ status: x.status, text: x.responseText, range: x.getResponseHeader('Range') }); };
+    x.onerror = x.onabort = x.ontimeout = () => { clearTimeout(quiet); res(null); };
+    arm(45000);
     x.send(blob.slice(start, total));
   });
 }
@@ -775,6 +832,12 @@ $('freeSpace').onclick = async () => {
   else { try { $('autoDrive').checked = localStorage.getItem('bj-autodrive') === '1'; } catch {} setTimeout(() => loadGis().catch(() => {}), 800); }
   $('autoDrive').onchange = e => { try { localStorage.setItem('bj-autodrive', e.target.checked ? '1' : '0'); } catch {} };
   setTimeout(loadEngine, 300);
+  try {
+    if (!inClaude && CONFIG.googleClientId) for (const v of await DB.all('videos')) {
+      if (v.drive && v.drive.uploadUrl && !v.drive.link && (v.blob || v.opfs)) drivePending.set(v.id, { rec: v, say: t => { $('vidCount').title = t; alertBox(t); } });
+    }
+    if (drivePending.size) setTimeout(resumeDrive, 1500);
+  } catch {}
   // A video shared from WhatsApp, VN, Gallery etc. (Android, after "Install app")
   if (new URLSearchParams(location.search).has('shared') && 'caches' in window) {
     try {

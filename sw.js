@@ -1,6 +1,6 @@
 // Keeps the app working offline after the first visit, and receives videos shared from other apps.
-const C = 'bj-v5';
-const FILES = ['./', 'index.html', 'app.js', 'engine.js', 'config.js', 'manifest.webmanifest', 'frames.json', 'packets.json', 'packet-raja-nj7005.webp', 'frame-hindi-portrait.png', 'frame-hindi-landscape.png', 'icon-192.png', 'icon-512.png'];
+const C = 'bj-v7';
+const FILES = ['./', 'index.html', 'app.js', 'engine.js', 'config.js', 'manifest.webmanifest', 'frames.json', 'packets.json', 'packet-raja-nj7005.webp', 'frame-hindi-portrait.png', 'frame-hindi-landscape.png', 'icon-192.png', 'icon-512.png', 'opfs-writer.js'];
 self.addEventListener('install', e => e.waitUntil(caches.open(C).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== C && x !== 'bj-share').map(x => caches.delete(x)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
@@ -24,8 +24,9 @@ self.addEventListener('fetch', e => {
     return;
   }
   if (e.request.method !== 'GET' || u.origin !== location.origin) return;
-  e.respondWith(caches.match(e.request, { ignoreSearch: true }).then(r => {
-    const net = fetch(e.request).then(res => { if (res.ok) caches.open(C).then(c => c.put(e.request, res.clone())); return res; }).catch(() => r);
-    return r || net;
-  }));
+  // Network first, so a new version of the app shows up straight away; the saved copy is used only without network.
+  e.respondWith(fetch(e.request).then(res => {
+    if (res.ok) { const copy = res.clone(); caches.open(C).then(c => c.put(e.request, copy)); }
+    return res;
+  }).catch(() => caches.match(e.request, { ignoreSearch: true })));
 });
