@@ -1,0 +1,61 @@
+name: Android app
+on:
+  push:
+    paths:
+      - 'android-app*.zip'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - name: Unpack app source
+        run: |
+          # the newest uploaded zip, even if the phone renamed it (for example "android-app (1).zip")
+          zip="$(git log -1 --diff-filter=AM --name-only --pretty=format: -- 'android-app*.zip' | grep . | head -n 1)"
+          echo "Using $zip"
+          unzip -q -o "$zip" -d unpacked
+          src="$(dirname "$(find unpacked -name settings.gradle | head -n 1)")"
+          mv "$src" android
+      - name: Check whether the app itself changed
+        id: src
+        run: |
+          sum="$(cd android && find . -type f ! -path './catalog/*' -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64)"
+          echo "$sum" > src.sha
+          old=""
+          if gh release download android -p src.sha -O old.sha 2>/dev/null; then old="$(cat old.sha)"; fi
+          if [ "$sum" = "$old" ] && gh release view android --json assets -q '.assets[].name' | grep -qx brand-jacket.apk; then
+            echo "build=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build install file
+        if: steps.src.outputs.build == 'yes'
+        working-directory: android
+        run: |
+          if [ -d catalog ]; then mkdir -p app/src/main/assets/catalog && cp catalog/* app/src/main/assets/catalog/; fi
+          gradle assembleRelease --no-daemon --stacktrace
+      - name: Publish
+        run: |
+          gh release view android > /dev/null 2>&1 || gh release create android --title "Brand Jacket Android app" --notes "Latest build of the Brand Jacket Android app."
+          # products and packets: every phone picks these up by itself, no new install needed
+          if [ -d android/catalog ]; then gh release upload android android/catalog/* --clobber; fi
+          if [ "${{ steps.src.outputs.build }}" = "yes" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk brand-jacket.apk
+            echo "{\"versionCode\": ${GITHUB_RUN_NUMBER}}" > version.json
+            gh release upload android brand-jacket.apk version.json src.sha --clobber
+          fi
